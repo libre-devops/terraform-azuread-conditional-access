@@ -129,6 +129,25 @@ That policy deploys in report-only. To enforce it, set `state = "enabled"` on th
   running it: unlike the rest of this library it changes the security configuration of a real
   tenant rather than creating disposable resources in a resource group.
 
+## Terraform policy
+
+[`policies`](./policies) holds [Terraform policies](https://developer.hashicorp.com/terraform/policy) for
+the resources this module manages. In an HCP Terraform or Terraform Enterprise policy set they check
+every plan, whichever module or resource block a resource comes from.
+
+| Policy | Resource | What it asks for |
+|--------|----------|------------------|
+| `emergency_access_excluded` | `azuread_conditional_access_policy` | Add the emergency access group to `excluded_groups`, or its accounts to `excluded_users`, in the users block, so that a mistake in the policy does not lock every administrator out of the tenant. Ignore this for a policy that can never apply to an administrator, such as one for guests. |
+| `no_tenant_wide_block` | `azuread_conditional_access_policy` | Narrow this policy with `client_app_types` or another condition, because it blocks every user from every application. Ignore this if `insider_risk_levels` or `authentication_flow_transfer_methods` narrows it, or if you mean to block every location except the ones in `excluded_locations`. |
+| `trusted_ranges_are_narrow` | `azuread_named_location` | Keep every range in the `ip_ranges` of a trusted location at /16 or narrower, because everybody inside it gets past a control that exempts trusted locations. |
+
+They warn and never stop a run, and the module works the same without them. To use them, copy the
+folder at a release tag into the repository behind your policy set, and raise `enforcement_level` on
+the ones that should stop a run. They need Terraform 1.17 or later. `just policy` checks them with
+[`tfpolicy`](https://developer.hashicorp.com/terraform/policy/install), and the
+[Terraform policy standards](https://libredevops.org/docs/documents/terraform-policy-standards) say how
+they are written.
+
 ## Developing
 
 Local work needs **PowerShell 7+** and **[`just`](https://github.com/casey/just)**, because the recipes
@@ -138,10 +157,10 @@ just with `brew install just`, or `uv tool add rust-just` then `uv run just <rec
 
 Run `just` to list recipes: `just update-ldo-pwsh` (install or force-update LibreDevOpsHelpers from
 PSGallery), `just validate`, `just scan` (Trivy only), `just pwsh-analyze` (PSScriptAnalyzer only),
-`just plan`, `just apply`, `just destroy`, `just e2e`, `just test`, and `just docs` (the
-plan/apply/destroy recipes mirror the action, including the storage firewall dance; `just e2e`
-applies an example then always destroys it, defaulting to `minimal`, so nothing is left running).
-Releasing is also `just`:
+`just plan`, `just apply`, `just destroy`, `just e2e`, `just test`, `just policy` (the Terraform
+policies and their tests; needs tfpolicy), and `just docs` (the plan/apply/destroy recipes mirror
+the action, including the storage firewall dance; `just e2e` applies an example then always
+destroys it, defaulting to `minimal`, so nothing is left running). Releasing is also `just`:
 `just increment-release [patch|minor|major]` bumps, tags, and publishes a GitHub release, and the
 Terraform Registry picks up the tag.
 
@@ -177,14 +196,14 @@ The Requirements, Providers, Inputs, Outputs, and Resources below are generated 
 ## Requirements
 
 | Name | Version |
-|------|---------|
+| ---- | ------- |
 | <a name="requirement_terraform"></a> [terraform](#requirement\_terraform) | >= 1.9.0, < 2.0.0 |
 | <a name="requirement_azuread"></a> [azuread](#requirement\_azuread) | >= 3.0.0, < 4.0.0 |
 
 ## Providers
 
 | Name | Version |
-|------|---------|
+| ---- | ------- |
 | <a name="provider_azuread"></a> [azuread](#provider\_azuread) | >= 3.0.0, < 4.0.0 |
 
 ## Modules
@@ -194,7 +213,7 @@ No modules.
 ## Resources
 
 | Name | Type |
-|------|------|
+| ---- | ---- |
 | [azuread_authentication_strength_policy.this](https://registry.terraform.io/providers/hashicorp/azuread/latest/docs/resources/authentication_strength_policy) | resource |
 | [azuread_conditional_access_policy.this](https://registry.terraform.io/providers/hashicorp/azuread/latest/docs/resources/conditional_access_policy) | resource |
 | [azuread_named_location.this](https://registry.terraform.io/providers/hashicorp/azuread/latest/docs/resources/named_location) | resource |
@@ -202,7 +221,7 @@ No modules.
 ## Inputs
 
 | Name | Description | Type | Default | Required |
-|------|-------------|------|---------|:--------:|
+| ---- | ----------- | ---- | ------- | :------: |
 | <a name="input_authentication_strength_policies"></a> [authentication\_strength\_policies](#input\_authentication\_strength\_policies) | Custom authentication strength policies, keyed by display name. An authentication strength is a<br/>named set of acceptable authentication method combinations, which a policy's grant control can<br/>demand instead of the blunt built-in mfa control.<br/><br/>Use it to require phishing-resistant methods (FIDO2, Windows Hello for Business, certificate<br/>based) rather than any second factor, which is what "require MFA" actually means and is why so<br/>many MFA policies survive an adversary-in-the-middle phish.<br/><br/>A policy in var.conditional\_access\_policies references one of these by its key through<br/>grant\_controls.authentication\_strength\_key, which is what wires the dependency without a<br/>hand-maintained depends\_on. | <pre>map(object({<br/>    allowed_combinations = set(string)<br/>    description          = optional(string)<br/>  }))</pre> | `{}` | no |
 | <a name="input_break_glass_group_object_ids"></a> [break\_glass\_group\_object\_ids](#input\_break\_glass\_group\_object\_ids) | Object ids of the break-glass (emergency access) groups. The module appends these to the excluded<br/>groups of EVERY conditional access policy it creates.<br/><br/>This is the whole reason to use a module for conditional access rather than writing the resources<br/>directly. A policy that blocks or demands MFA of every user, applied to every application, will<br/>lock every administrator out of the tenant including the one running Terraform, and the recovery<br/>is a support case. Microsoft's guidance is to keep two cloud-only emergency accounts excluded<br/>from every policy; injecting the exclusion here means it cannot be forgotten on the one policy<br/>that matters.<br/><br/>The exclusion is added, never replaced: a policy may still list its own excluded\_groups and both<br/>sets apply.<br/><br/>Required whenever any policy is declared. Leave it empty only when the module is used for named<br/>locations or authentication strengths alone. | `list(string)` | `[]` | no |
 | <a name="input_conditional_access_policies"></a> [conditional\_access\_policies](#input\_conditional\_access\_policies) | Conditional access policies, keyed by a handle that doubles as the display name unless<br/>display\_name is set.<br/><br/>state defaults to enabledForReportingButNotEnforced, NOT enabled. A conditional access policy is<br/>the one piece of configuration in a tenant that can deny everybody access to everything, so the<br/>safe state is the default and enforcement is the deliberate act. Run a policy in report-only,<br/>read the sign-in logs to see what it would have done, then enforce it.<br/><br/>Moving a policy to enabled also wants its key naming in var.enforcement\_acknowledged, otherwise a<br/>check block reports it. That records who decided to enforce, in the pull request that did it.<br/><br/>Composition, so no id is copied by hand:<br/>  - grant\_controls.authentication\_strength\_key names a key in var.authentication\_strength\_policies.<br/>  - conditions.locations.included\_location\_keys and excluded\_location\_keys name keys in<br/>    var.named\_locations. The raw included\_locations and excluded\_locations lists still take the<br/>    literals All and AllTrusted, or object ids of locations this module does not manage.<br/><br/>The break-glass groups are appended to conditions.users.excluded\_groups automatically. | <pre>map(object({<br/>    display_name = optional(string)<br/>    state        = optional(string, "enabledForReportingButNotEnforced")<br/><br/>    conditions = object({<br/>      client_app_types                     = optional(list(string), ["all"])<br/>      sign_in_risk_levels                  = optional(list(string))<br/>      user_risk_levels                     = optional(list(string))<br/>      service_principal_risk_levels        = optional(list(string))<br/>      insider_risk_levels                  = optional(string)<br/>      authentication_flow_transfer_methods = optional(set(string))<br/><br/>      applications = object({<br/>        included_applications = optional(list(string))<br/>        included_user_actions = optional(list(string))<br/>        excluded_applications = optional(list(string))<br/><br/>        filter = optional(object({<br/>          mode = string<br/>          rule = string<br/>        }))<br/>      })<br/><br/>      users = object({<br/>        included_users  = optional(list(string))<br/>        included_groups = optional(list(string))<br/>        included_roles  = optional(list(string))<br/><br/>        excluded_users  = optional(list(string), [])<br/>        excluded_groups = optional(list(string), [])<br/>        excluded_roles  = optional(list(string), [])<br/><br/>        included_guests_or_external_users = optional(list(object({<br/>          guest_or_external_user_types = list(string)<br/><br/>          external_tenants = optional(list(object({<br/>            membership_kind = string<br/>            members         = optional(list(string))<br/>          })), [])<br/>        })), [])<br/><br/>        excluded_guests_or_external_users = optional(list(object({<br/>          guest_or_external_user_types = list(string)<br/><br/>          external_tenants = optional(list(object({<br/>            membership_kind = string<br/>            members         = optional(list(string))<br/>          })), [])<br/>        })), [])<br/>      })<br/><br/>      platforms = optional(object({<br/>        included_platforms = list(string)<br/>        excluded_platforms = optional(list(string))<br/>      }))<br/><br/>      locations = optional(object({<br/>        included_locations     = optional(list(string), [])<br/>        excluded_locations     = optional(list(string), [])<br/>        included_location_keys = optional(list(string), [])<br/>        excluded_location_keys = optional(list(string), [])<br/>      }))<br/><br/>      devices = optional(object({<br/>        filter = object({<br/>          mode = string<br/>          rule = string<br/>        })<br/>      }))<br/><br/>      client_applications = optional(object({<br/>        included_service_principals = optional(list(string))<br/>        excluded_service_principals = optional(list(string))<br/><br/>        filter = optional(object({<br/>          mode = string<br/>          rule = string<br/>        }))<br/>      }))<br/>    })<br/><br/>    grant_controls = optional(object({<br/>      operator                          = optional(string, "OR")<br/>      built_in_controls                 = optional(list(string))<br/>      custom_authentication_factors     = optional(list(string))<br/>      terms_of_use                      = optional(list(string))<br/>      authentication_strength_key       = optional(string)<br/>      authentication_strength_policy_id = optional(string)<br/>    }))<br/><br/>    session_controls = optional(object({<br/>      application_enforced_restrictions_enabled = optional(bool)<br/>      cloud_app_security_policy                 = optional(string)<br/>      disable_resilience_defaults               = optional(bool)<br/>      persistent_browser_mode                   = optional(string)<br/>      sign_in_frequency                         = optional(number)<br/>      sign_in_frequency_authentication_type     = optional(string)<br/>      sign_in_frequency_interval                = optional(string)<br/>      sign_in_frequency_period                  = optional(string)<br/>    }))<br/>  }))</pre> | `{}` | no |
@@ -212,7 +231,7 @@ No modules.
 ## Outputs
 
 | Name | Description |
-|------|-------------|
+| ---- | ----------- |
 | <a name="output_authentication_strength_policies"></a> [authentication\_strength\_policies](#output\_authentication\_strength\_policies) | The full authentication strength policy objects, keyed by display name. |
 | <a name="output_authentication_strength_policy_ids"></a> [authentication\_strength\_policy\_ids](#output\_authentication\_strength\_policy\_ids) | Map of display name to policy id. |
 | <a name="output_break_glass_group_object_ids"></a> [break\_glass\_group\_object\_ids](#output\_break\_glass\_group\_object\_ids) | The break-glass groups excluded from every policy this module created. Echoed back so a downstream check can assert the module was given the groups the estate expects, rather than an empty list. |
