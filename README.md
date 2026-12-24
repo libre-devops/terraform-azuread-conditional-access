@@ -88,9 +88,9 @@ checks.
 The conditional access API is rate limited to **one request per second**. Terraform backs off and
 retries, but a large change set is slow rather than broken. Reduce `-parallelism` if it matters.
 
-Using `conditions.applications.filter` or `conditions.devices.filter` requires the **Attribute
-Definition Reader** role, which is not included in Global Administrator and must be assigned
-separately.
+Using `conditions.applications.filter` or `conditions.client_applications.filter` requires the
+**Attribute Definition Reader** role, which is not included in Global Administrator and must be
+assigned separately.
 
 ## Usage
 
@@ -166,10 +166,7 @@ Terraform Registry picks up the tag.
 
 The test suite is plan-time and offline: `terraform init -backend=false && terraform test` needs no
 credentials. Two runs apply rather than plan, because the ids they assert on are computed and so
-unknowable at plan time; the provider is mocked, so those applies stay entirely local. Note that
-`terraform test` treats a `check` block failure as a run failure, so the advisory checks cannot be
-asserted from a passing run; they are exercised by hand against a deliberately broken configuration
-when they change.
+unknowable at plan time; the provider is mocked, so those applies stay entirely local.
 
 ## Security scan exceptions
 
@@ -198,13 +195,13 @@ The Requirements, Providers, Inputs, Outputs, and Resources below are generated 
 | Name | Version |
 | ---- | ------- |
 | <a name="requirement_terraform"></a> [terraform](#requirement\_terraform) | >= 1.9.0, < 2.0.0 |
-| <a name="requirement_azuread"></a> [azuread](#requirement\_azuread) | >= 3.0.0, < 4.0.0 |
+| <a name="requirement_azuread"></a> [azuread](#requirement\_azuread) | >= 3.9.0, < 4.0.0 |
 
 ## Providers
 
 | Name | Version |
 | ---- | ------- |
-| <a name="provider_azuread"></a> [azuread](#provider\_azuread) | >= 3.0.0, < 4.0.0 |
+| <a name="provider_azuread"></a> [azuread](#provider\_azuread) | >= 3.9.0, < 4.0.0 |
 
 ## Modules
 

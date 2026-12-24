@@ -521,3 +521,80 @@ run "acknowledged_enforcement_is_reported_without_warning" {
     error_message = "Nothing should remain in report-only here."
   }
 }
+
+# ---------------------------------------------------------------------------------------------
+# The checks, which warn and never stop a run.
+# ---------------------------------------------------------------------------------------------
+run "warns_about_enforcement_nobody_acknowledged" {
+  command = plan
+
+  variables {
+    conditional_access_policies = {
+      "require-mfa" = {
+        state = "enabled"
+
+        conditions = {
+          applications = { included_applications = ["All"] }
+          users        = { included_users = ["All"] }
+        }
+        grant_controls = { built_in_controls = ["mfa"] }
+      }
+    }
+  }
+
+  expect_failures = [check.enforcement_is_acknowledged]
+}
+
+run "warns_about_a_tenant_wide_block" {
+  command = plan
+
+  variables {
+    conditional_access_policies = {
+      "block-everything" = {
+        conditions = {
+          applications = { included_applications = ["All"] }
+          users        = { included_users = ["All"] }
+        }
+        grant_controls = { built_in_controls = ["block"] }
+      }
+    }
+  }
+
+  expect_failures = [check.tenant_wide_block_is_intentional]
+}
+
+run "warns_about_a_broad_trusted_location" {
+  command = plan
+
+  variables {
+    named_locations = {
+      "everything private" = {
+        ip = {
+          ip_ranges = ["10.0.0.0/8"]
+          trusted   = true
+        }
+      }
+    }
+  }
+
+  expect_failures = [check.trusted_locations_are_narrow]
+}
+
+run "a_broad_location_that_is_not_trusted_does_not_warn" {
+  command = plan
+
+  variables {
+    named_locations = {
+      "everything private" = {
+        ip = {
+          ip_ranges = ["10.0.0.0/8"]
+        }
+      }
+    }
+  }
+
+  assert {
+    condition     = length(output.trusted_named_locations) == 0
+    error_message = "A location should not be trusted unless the caller says so."
+  }
+}

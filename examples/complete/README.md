@@ -188,38 +188,38 @@ module "conditional_access" {
 ## Requirements
 
 | Name | Version |
-|------|---------|
+| ---- | ------- |
 | <a name="requirement_terraform"></a> [terraform](#requirement\_terraform) | >= 1.9.0, < 2.0.0 |
-| <a name="requirement_azuread"></a> [azuread](#requirement\_azuread) | >= 3.0.0, < 4.0.0 |
+| <a name="requirement_azuread"></a> [azuread](#requirement\_azuread) | >= 3.9.0, < 4.0.0 |
 
 ## Providers
 
 | Name | Version |
-|------|---------|
-| <a name="provider_azuread"></a> [azuread](#provider\_azuread) | >= 3.0.0, < 4.0.0 |
+| ---- | ------- |
+| <a name="provider_azuread"></a> [azuread](#provider\_azuread) | >= 3.9.0, < 4.0.0 |
 
 ## Modules
 
 | Name | Source | Version |
-|------|--------|---------|
+| ---- | ------ | ------- |
 | <a name="module_conditional_access"></a> [conditional\_access](#module\_conditional\_access) | ../../ | n/a |
 
 ## Resources
 
 | Name | Type |
-|------|------|
+| ---- | ---- |
 | [azuread_group.break_glass](https://registry.terraform.io/providers/hashicorp/azuread/latest/docs/resources/group) | resource |
 
 ## Inputs
 
 | Name | Description | Type | Default | Required |
-|------|-------------|------|---------|:--------:|
+| ---- | ----------- | ---- | ------- | :------: |
 | <a name="input_short"></a> [short](#input\_short) | Infix: short product code used in resource names. | `string` | `"ldo"` | no |
 
 ## Outputs
 
 | Name | Description |
-|------|-------------|
+| ---- | ----------- |
 | <a name="output_authentication_strength_policy_ids"></a> [authentication\_strength\_policy\_ids](#output\_authentication\_strength\_policy\_ids) | Map of display name to authentication strength policy id. |
 | <a name="output_break_glass_group_object_id"></a> [break\_glass\_group\_object\_id](#output\_break\_glass\_group\_object\_id) | The emergency access group excluded from every policy. Add its members by hand. |
 | <a name="output_conditional_access_policy_ids"></a> [conditional\_access\_policy\_ids](#output\_conditional\_access\_policy\_ids) | Map of the caller's handle to the policy object id. |

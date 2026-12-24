@@ -62,9 +62,9 @@ module "conditional_access" {
 ## Requirements
 
 | Name | Version |
-|------|---------|
+| ---- | ------- |
 | <a name="requirement_terraform"></a> [terraform](#requirement\_terraform) | >= 1.9.0, < 2.0.0 |
-| <a name="requirement_azuread"></a> [azuread](#requirement\_azuread) | >= 3.0.0, < 4.0.0 |
+| <a name="requirement_azuread"></a> [azuread](#requirement\_azuread) | >= 3.9.0, < 4.0.0 |
 
 ## Providers
 
@@ -73,7 +73,7 @@ No providers.
 ## Modules
 
 | Name | Source | Version |
-|------|--------|---------|
+| ---- | ------ | ------- |
 | <a name="module_conditional_access"></a> [conditional\_access](#module\_conditional\_access) | ../../ | n/a |
 
 ## Resources
@@ -83,13 +83,13 @@ No resources.
 ## Inputs
 
 | Name | Description | Type | Default | Required |
-|------|-------------|------|---------|:--------:|
+| ---- | ----------- | ---- | ------- | :------: |
 | <a name="input_short"></a> [short](#input\_short) | Infix: short product code used in resource names. | `string` | `"ldo"` | no |
 
 ## Outputs
 
 | Name | Description |
-|------|-------------|
+| ---- | ----------- |
 | <a name="output_named_location_ids"></a> [named\_location\_ids](#output\_named\_location\_ids) | Map of display name to object id, for a policy elsewhere to reference. |
 | <a name="output_trusted_named_locations"></a> [trusted\_named\_locations](#output\_trusted\_named\_locations) | Locations flagged trusted. Each is a bypass for any except-from-trusted-location control. |
 <!-- END_TF_DOCS -->
