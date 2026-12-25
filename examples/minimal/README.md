@@ -14,15 +14,7 @@
 
 # Minimal example
 
-One named location, and no conditional access policies at all.
-
-This is deliberately the safest thing the module can do. A named location is inert: it is a
-definition that policies may refer to, and on its own it changes nobody's access. Because no policy
-is declared, `break_glass_group_object_ids` is not required here.
-
-The ranges are RFC 5737 documentation ranges, so the example names nothing real. `trusted` is kept
-narrow on purpose, since anything inside a trusted location satisfies an
-except-from-a-trusted-location control.
+One named location and no policies, which is the smallest thing the module does.
 
 Run it with `just e2e minimal`, which applies the stack then always destroys it.
 
@@ -32,28 +24,15 @@ Run it with `just e2e minimal`, which applies the stack then always destroys it.
 ## Example configuration
 
 ```hcl
-# Minimal call: one named location, and no policies at all.
-#
-# This is deliberately the safest thing the module can do. A named location is inert: it is a
-# definition that policies may refer to, and on its own it changes nobody's access. Because it
-# declares no policies, break_glass_group_object_ids is not required here.
-#
-# The complete example is the one that creates policies, and it carries a warning for that reason.
+# One named location and no policies, so no emergency access group is needed. Nobody's sign-in changes until a
+# policy refers to the location.
 module "conditional_access" {
   source = "../../"
 
   named_locations = {
     "${var.short} office ranges" = {
-      ip = {
-        # Documentation ranges (RFC 5737), so this example names nothing real. Replace with your own
-        # egress ranges before using it.
-        ip_ranges = ["203.0.113.0/24", "198.51.100.0/24"]
-
-        # Trusted is a bypass: anything inside a trusted location satisfies an
-        # except-from-a-trusted-location control. Kept narrow on purpose, and the module warns if a
-        # trusted range is broader than a /16.
-        trusted = true
-      }
+      # Documentation ranges (RFC 5737). Write your own egress ranges here.
+      ip = { ip_ranges = ["203.0.113.0/24", "198.51.100.0/24"] }
     }
   }
 }
@@ -63,7 +42,7 @@ module "conditional_access" {
 
 | Name | Version |
 | ---- | ------- |
-| <a name="requirement_terraform"></a> [terraform](#requirement\_terraform) | >= 1.9.0, < 2.0.0 |
+| <a name="requirement_terraform"></a> [terraform](#requirement\_terraform) | >= 1.17.0, < 2.0.0 |
 | <a name="requirement_azuread"></a> [azuread](#requirement\_azuread) | >= 3.9.0, < 4.0.0 |
 
 ## Providers
@@ -90,6 +69,5 @@ No resources.
 
 | Name | Description |
 | ---- | ----------- |
-| <a name="output_named_location_ids"></a> [named\_location\_ids](#output\_named\_location\_ids) | Map of display name to object id, for a policy elsewhere to reference. |
-| <a name="output_trusted_named_locations"></a> [trusted\_named\_locations](#output\_trusted\_named\_locations) | Locations flagged trusted. Each is a bypass for any except-from-trusted-location control. |
+| <a name="output_named_location_ids"></a> [named\_location\_ids](#output\_named\_location\_ids) | Map of display name to object id, for a policy elsewhere. |
 <!-- END_TF_DOCS -->

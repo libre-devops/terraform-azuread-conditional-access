@@ -1,600 +1,761 @@
-# Plan-time tests for the module. The azuread provider is mocked, so no credentials and no tenant
-# calls are needed:
+# What the module sends. The provider is mocked, so this needs no sign-in and no tenant:
 #   terraform init -backend=false && terraform test
 #
-# Shaped mock ids: the module resolves named location and authentication strength KEYS to the object
-# ids of resources it created, and those are computed. Giving them GUID-shaped values lets the
-# resolution be asserted on rather than guessed at.
+# rules.tftest.hcl has what the module refuses, checks.tftest.hcl what it warns about.
+
 mock_provider "azuread" {
   mock_resource "azuread_named_location" {
-    defaults = {
-      object_id = "aaaaaaaa-1111-2222-3333-444444444444"
-    }
+    defaults = { object_id = "aaaaaaaa-0000-0000-0000-000000000000" }
   }
 
-  # Not a bare GUID: the conditional access resource parses this id as a segmented path and rejects
-  # anything that is not /policies/authenticationStrengthPolicies/<id>.
+  # The provider takes a strength only by an id of this form.
   mock_resource "azuread_authentication_strength_policy" {
-    defaults = {
-      id = "/policies/authenticationStrengthPolicies/bbbbbbbb-1111-2222-3333-444444444444"
-    }
+    defaults = { id = "/policies/authenticationStrengthPolicies/bbbbbbbb-0000-0000-0000-000000000000" }
   }
 }
 
 variables {
   break_glass_group_object_ids = ["99999999-9999-9999-9999-999999999999"]
+
+  # Not inputs of the module: the parts that most policies below have in common.
+  everybody = {
+    applications = { included_applications = ["All"] }
+    users        = { included_users = ["All"] }
+  }
+  mfa   = { built_in_controls = ["mfa"] }
+  block = { built_in_controls = ["block"] }
 }
 
-# ---------------------------------------------------------------------------------------------
-# Defaults and the safety rail.
-# ---------------------------------------------------------------------------------------------
-run "bare_call_creates_nothing" {
+run "nothing_given_creates_nothing" {
   command = plan
 
   assert {
-    condition     = length(azuread_conditional_access_policy.this) == 0
-    error_message = "A bare call should create no policies."
+    condition     = length(azuread_conditional_access_policy.this) + length(azuread_named_location.this) + length(azuread_authentication_strength_policy.this) == 0
+    error_message = "Without policies, locations or strengths there should be nothing to create."
   }
 
   assert {
-    condition     = length(azuread_named_location.this) == 0
-    error_message = "A bare call should create no named locations."
+    condition     = output.break_glass_group_object_ids == tolist(["99999999-9999-9999-9999-999999999999"])
+    error_message = "break_glass_group_object_ids should give back the groups."
   }
 }
 
-run "policies_require_a_break_glass_group" {
+run "null_means_the_default" {
+  command = plan
+
+  variables {
+    break_glass_group_object_ids     = null
+    named_locations                  = null
+    authentication_strength_policies = null
+    conditional_access_policies      = null
+    enforcement_acknowledged         = null
+    timeouts                         = null
+  }
+
+  assert {
+    condition     = length(azuread_conditional_access_policy.this) + length(azuread_named_location.this) + length(azuread_authentication_strength_policy.this) == 0
+    error_message = "null for every input should be the same as leaving them out."
+  }
+}
+
+run "a_policy_with_the_fewest_inputs" {
+  command = plan
+
+  variables {
+    timeouts = null
+
+    conditional_access_policies = {
+      "left out" = { conditions = var.everybody, grant_controls = var.mfa }
+
+      "null" = {
+        display_name     = null
+        state            = null
+        conditions       = merge(var.everybody, { client_app_types = null, user_risk_levels = null, locations = null })
+        grant_controls   = merge(var.mfa, { operator = null, terms_of_use = null })
+        session_controls = null
+      }
+    }
+  }
+
+  assert {
+    condition     = alltrue([for policy in azuread_conditional_access_policy.this : policy.state == "enabledForReportingButNotEnforced"])
+    error_message = "A policy should start in report-only."
+  }
+
+  assert {
+    condition     = alltrue([for key, policy in azuread_conditional_access_policy.this : policy.display_name == key])
+    error_message = "The key should be the display name."
+  }
+
+  # Compared as a whole, so that a condition nobody asked for shows.
+  assert {
+    condition = alltrue([
+      for policy in azuread_conditional_access_policy.this : jsonencode({
+        for name, value in policy.conditions[0] : name => value if name != "insider_risk_levels"
+        }) == jsonencode({
+        client_app_types                     = ["all"]
+        sign_in_risk_levels                  = []
+        user_risk_levels                     = []
+        service_principal_risk_levels        = []
+        authentication_flow_transfer_methods = []
+        applications                         = [{ included_applications = ["All"], included_user_actions = null, excluded_applications = [], filter = [] }]
+        platforms                            = []
+        locations                            = []
+        devices                              = []
+        client_applications                  = []
+
+        users = [{
+          included_users                    = ["All"]
+          included_groups                   = []
+          included_roles                    = []
+          included_guests_or_external_users = []
+          excluded_users                    = []
+          excluded_groups                   = ["99999999-9999-9999-9999-999999999999"]
+          excluded_roles                    = []
+          excluded_guests_or_external_users = []
+        }]
+      })
+    ])
+    error_message = "A policy should have the conditions it was given, every kind of client, and nothing else."
+  }
+
+  assert {
+    condition = alltrue([
+      for policy in azuread_conditional_access_policy.this : length(policy.session_controls) == 0 && jsonencode(policy.grant_controls) == jsonencode([{
+        operator                          = "OR"
+        built_in_controls                 = ["mfa"]
+        custom_authentication_factors     = []
+        terms_of_use                      = []
+        authentication_strength_policy_id = null
+      }])
+    ])
+    error_message = "A policy should have the control it was given, with OR, and no session controls."
+  }
+
+  assert {
+    condition     = output.report_only_policies == tolist(["left out", "null"]) && length(output.enforced_policies) + length(output.disabled_policies) == 0
+    error_message = "Both policies should be in report_only_policies, and in no other list."
+  }
+}
+
+# The policy in the README. Sent with every kind of client, it would block everybody.
+run "block_of_legacy_authentication" {
+  command = plan
+
+  variables {
+    conditional_access_policies = {
+      "block-legacy-authentication" = {
+        conditions     = merge(var.everybody, { client_app_types = ["exchangeActiveSync", "other"] })
+        grant_controls = var.block
+      }
+    }
+  }
+
+  assert {
+    condition = (
+      azuread_conditional_access_policy.this["block-legacy-authentication"].conditions[0].client_app_types == tolist(["exchangeActiveSync", "other"])
+      && azuread_conditional_access_policy.this["block-legacy-authentication"].grant_controls[0].built_in_controls == tolist(["block"])
+      && azuread_conditional_access_policy.this["block-legacy-authentication"].conditions[0].users[0].excluded_groups == tolist(["99999999-9999-9999-9999-999999999999"])
+    )
+    error_message = "The policy should block the two old kinds of client alone, and nobody in the emergency access group."
+  }
+}
+
+run "emergency_access_groups_in_every_policy_for_users" {
+  command = plan
+
+  variables {
+    conditional_access_policies = {
+      "report-only" = { conditions = var.everybody, grant_controls = var.mfa }
+      "enabled"     = { state = "enabled", conditions = var.everybody, grant_controls = var.mfa }
+      "disabled"    = { state = "disabled", conditions = var.everybody, grant_controls = var.mfa }
+
+      "roles" = {
+        conditions     = merge(var.everybody, { users = { included_roles = ["62e90394-69f5-4237-9190-012177145e10"] } })
+        grant_controls = var.mfa
+      }
+
+      "guests" = {
+        conditions = merge(var.everybody, {
+          users = { included_guests_or_external_users = { guest_or_external_user_types = ["b2bCollaborationGuest"] } }
+        })
+        grant_controls = var.mfa
+      }
+
+      "user action" = {
+        conditions     = merge(var.everybody, { applications = { included_user_actions = ["urn:user:registerdevice"] } })
+        grant_controls = var.mfa
+      }
+
+      "session controls only" = { conditions = var.everybody, session_controls = { persistent_browser_mode = "never" } }
+      "block"                 = { conditions = var.everybody, grant_controls = var.block }
+    }
+
+    enforcement_acknowledged = ["enabled", "block"]
+  }
+
+  assert {
+    condition = alltrue([
+      for policy in azuread_conditional_access_policy.this :
+      policy.conditions[0].users[0].excluded_groups == tolist(["99999999-9999-9999-9999-999999999999"])
+    ])
+    error_message = "Every policy for users should exclude the emergency access group."
+  }
+
+  assert {
+    condition     = alltrue([for groups in output.policy_excluded_groups : groups == tolist(["99999999-9999-9999-9999-999999999999"])])
+    error_message = "policy_excluded_groups should show it."
+  }
+
+  assert {
+    condition = (
+      output.enforced_policies == tolist(["enabled"])
+      && output.disabled_policies == tolist(["disabled"])
+      && output.report_only_policies == tolist(["block", "guests", "report-only", "roles", "session controls only", "user action"])
+    )
+    error_message = "enforced_policies, disabled_policies and report_only_policies should go by state."
+  }
+}
+
+run "no_emergency_access_groups_in_a_policy_for_workload_identities" {
+  command = plan
+
+  variables {
+    conditional_access_policies = {
+      "users" = { conditions = var.everybody, grant_controls = var.mfa }
+
+      "workload" = {
+        conditions = {
+          applications        = { included_applications = ["All"] }
+          users               = { included_users = ["None"], excluded_groups = ["11111111-1111-1111-1111-111111111111"] }
+          client_applications = { included_service_principals = ["22222222-2222-2222-2222-222222222222"] }
+        }
+        grant_controls = { built_in_controls = ["block"] }
+      }
+    }
+  }
+
+  assert {
+    condition = jsonencode(output.policy_excluded_groups) == jsonencode({
+      "users"    = ["99999999-9999-9999-9999-999999999999"]
+      "workload" = ["11111111-1111-1111-1111-111111111111"]
+    })
+    error_message = "The emergency access group should be in the policy for users alone."
+  }
+
+  assert {
+    condition     = azuread_conditional_access_policy.this["workload"].conditions[0].users[0].excluded_groups == tolist(["11111111-1111-1111-1111-111111111111"])
+    error_message = "The resource should say the same as the output."
+  }
+}
+
+run "no_emergency_access_group_needed_without_a_policy_for_users" {
   command = plan
 
   variables {
     break_glass_group_object_ids = []
 
     conditional_access_policies = {
-      "require-mfa" = {
+      "workload" = {
         conditions = {
-          applications = { included_applications = ["All"] }
-          users        = { included_users = ["All"] }
-        }
-        grant_controls = { built_in_controls = ["mfa"] }
-      }
-    }
-  }
-
-  expect_failures = [var.conditional_access_policies]
-}
-
-run "rejects_a_break_glass_group_that_is_not_a_guid" {
-  command = plan
-
-  variables {
-    break_glass_group_object_ids = ["Break Glass Accounts"]
-  }
-
-  expect_failures = [var.break_glass_group_object_ids]
-}
-
-run "state_defaults_to_report_only" {
-  command = plan
-
-  variables {
-    conditional_access_policies = {
-      "require-mfa" = {
-        conditions = {
-          applications = { included_applications = ["All"] }
-          users        = { included_users = ["All"] }
-        }
-        grant_controls = { built_in_controls = ["mfa"] }
-      }
-    }
-  }
-
-  assert {
-    condition     = azuread_conditional_access_policy.this["require-mfa"].state == "enabledForReportingButNotEnforced"
-    error_message = "A new policy must default to report-only. Conditional access is the one thing in a tenant that can deny everybody access to everything, so enforcement has to be the deliberate act."
-  }
-
-  assert {
-    condition     = azuread_conditional_access_policy.this["require-mfa"].display_name == "require-mfa"
-    error_message = "display_name should default to the map key."
-  }
-
-  assert {
-    condition     = output.report_only_policies == tolist(["require-mfa"])
-    error_message = "report_only_policies should list the policy."
-  }
-
-  assert {
-    condition     = length(output.enforced_policies) == 0
-    error_message = "Nothing should be enforced by default."
-  }
-}
-
-# ---------------------------------------------------------------------------------------------
-# The break-glass injection. This is the reason the module exists.
-# ---------------------------------------------------------------------------------------------
-run "break_glass_groups_are_injected_into_every_policy" {
-  command = plan
-
-  variables {
-    conditional_access_policies = {
-      "block-legacy-auth" = {
-        conditions = {
-          client_app_types = ["exchangeActiveSync", "other"]
-          applications     = { included_applications = ["All"] }
-          users            = { included_users = ["All"] }
+          applications        = { included_applications = ["All"] }
+          users               = { included_users = ["None"] }
+          client_applications = { included_service_principals = ["22222222-2222-2222-2222-222222222222"] }
         }
         grant_controls = { built_in_controls = ["block"] }
       }
-
-      "require-mfa-admins" = {
-        conditions = {
-          applications = { included_applications = ["All"] }
-          users        = { included_roles = ["62e90394-69f5-4237-9190-012177145e10"] }
-        }
-        grant_controls = { built_in_controls = ["mfa"] }
-      }
     }
   }
 
   assert {
-    condition     = contains(azuread_conditional_access_policy.this["block-legacy-auth"].conditions[0].users[0].excluded_groups, "99999999-9999-9999-9999-999999999999")
-    error_message = "Every policy must exclude the break-glass groups, including one that declared no exclusions of its own."
-  }
-
-  assert {
-    condition     = contains(azuread_conditional_access_policy.this["require-mfa-admins"].conditions[0].users[0].excluded_groups, "99999999-9999-9999-9999-999999999999")
-    error_message = "The break-glass exclusion must reach every policy, not only the first."
-  }
-
-  assert {
-    condition     = output.policy_excluded_groups["block-legacy-auth"] == tolist(["99999999-9999-9999-9999-999999999999"])
-    error_message = "policy_excluded_groups should report the effective exclusions after injection."
+    condition     = length(azuread_conditional_access_policy.this["workload"].conditions[0].users[0].excluded_groups) == 0
+    error_message = "There should be nothing to exclude."
   }
 }
 
-run "break_glass_is_appended_to_existing_exclusions_and_deduplicated" {
+run "emergency_access_groups_beside_the_policy_s_own" {
   command = plan
 
   variables {
-    break_glass_group_object_ids = [
-      "99999999-9999-9999-9999-999999999999",
-      "88888888-8888-8888-8888-888888888888",
-    ]
+    break_glass_group_object_ids = ["99999999-9999-9999-9999-99999999999A", "88888888-8888-8888-8888-888888888888"]
 
     conditional_access_policies = {
-      "require-mfa" = {
-        conditions = {
-          applications = { included_applications = ["All"] }
+      "p" = {
+        conditions = merge(var.everybody, {
           users = {
-            included_users = ["All"]
-
-            # One of these is already a break-glass group, so the merge must not duplicate it.
-            excluded_groups = [
-              "11111111-1111-1111-1111-111111111111",
-              "99999999-9999-9999-9999-999999999999",
-            ]
+            included_users  = ["All"]
+            excluded_groups = ["11111111-1111-1111-1111-111111111111", "99999999-9999-9999-9999-99999999999a"]
           }
-        }
-        grant_controls = { built_in_controls = ["mfa"] }
+        })
+        grant_controls = var.mfa
       }
     }
   }
 
   assert {
-    condition = output.policy_excluded_groups["require-mfa"] == tolist([
+    condition = azuread_conditional_access_policy.this["p"].conditions[0].users[0].excluded_groups == tolist([
       "11111111-1111-1111-1111-111111111111",
+      "99999999-9999-9999-9999-99999999999a",
       "88888888-8888-8888-8888-888888888888",
-      "99999999-9999-9999-9999-999999999999",
     ])
-    error_message = "The policy's own exclusions must survive, the break-glass groups must be added, and a group named in both must appear once."
+    error_message = "The policy's own groups should stay, and a group in two spellings should go out once."
+  }
+
+  assert {
+    condition     = output.break_glass_group_object_ids == tolist(["99999999-9999-9999-9999-99999999999A", "88888888-8888-8888-8888-888888888888"])
+    error_message = "break_glass_group_object_ids should give back both groups."
   }
 }
 
-# ---------------------------------------------------------------------------------------------
-# Composition. Both of these resolve computed ids, so they apply rather than plan; the provider is
-# mocked, so the apply stays offline.
-# ---------------------------------------------------------------------------------------------
-run "authentication_strength_key_resolves_to_the_created_policy" {
+# Applied, because the ids are only known then. Each location and strength has its own.
+run "keys_become_ids" {
   command = apply
 
+  override_resource {
+    target = azuread_named_location.this["office"]
+    values = { object_id = "0ff1ce00-0000-0000-0000-000000000000" }
+  }
+
+  override_resource {
+    target = azuread_named_location.this["countries"]
+    values = { object_id = "c0c0c0c0-0000-0000-0000-000000000000" }
+  }
+
+  override_resource {
+    target = azuread_authentication_strength_policy.this["Passkeys"]
+    values = { id = "/policies/authenticationStrengthPolicies/dddddddd-0000-0000-0000-000000000000" }
+  }
+
   variables {
+    named_locations = {
+      "office"    = { ip = { ip_ranges = ["203.0.113.0/24"], trusted = true } }
+      "countries" = { country = { countries_and_regions = ["GB"] } }
+    }
+
     authentication_strength_policies = {
-      "Phishing resistant" = {
-        allowed_combinations = ["fido2", "windowsHelloForBusiness", "x509CertificateMultiFactor"]
-        description          = "Phishing-resistant methods only."
-      }
+      "Passkeys"           = { allowed_combinations = ["fido2"] }
+      "Phishing resistant" = { allowed_combinations = ["fido2", "x509CertificateMultiFactor"] }
     }
 
     conditional_access_policies = {
-      "require-phishing-resistant-admins" = {
+      "all but the office" = {
+        display_name = "MFA outside the office"
+
+        conditions = merge(var.everybody, {
+          locations = {
+            included_locations     = ["All"]
+            excluded_locations     = ["AllTrusted"]
+            excluded_location_keys = ["office"]
+          }
+        })
+        grant_controls = { authentication_strength_key = "Phishing resistant" }
+      }
+
+      "some countries" = {
+        conditions     = merge(var.everybody, { locations = { included_location_keys = ["countries"] } })
+        grant_controls = { authentication_strength_policy_id = "/policies/authenticationStrengthPolicies/cccccccc-0000-0000-0000-000000000000" }
+      }
+
+      "by key and by id" = {
+        conditions = merge(var.everybody, {
+          locations = {
+            included_locations     = ["c0c0c0c0-0000-0000-0000-000000000000"]
+            included_location_keys = ["countries"]
+            excluded_locations     = ["0ff1ce00-0000-0000-0000-000000000000"]
+            excluded_location_keys = ["office"]
+          }
+        })
+        grant_controls = { authentication_strength_key = "Passkeys" }
+      }
+    }
+  }
+
+  assert {
+    condition = jsonencode({ for key, policy in azuread_conditional_access_policy.this : key => policy.conditions[0].locations[0] }) == jsonencode({
+      "all but the office" = { included_locations = ["All"], excluded_locations = ["AllTrusted", "0ff1ce00-0000-0000-0000-000000000000"] }
+      "some countries"     = { included_locations = ["c0c0c0c0-0000-0000-0000-000000000000"], excluded_locations = [] }
+      "by key and by id"   = { included_locations = ["c0c0c0c0-0000-0000-0000-000000000000"], excluded_locations = ["0ff1ce00-0000-0000-0000-000000000000"] }
+    })
+    error_message = "A key should become the id of the location, next to the locations given as they are, and an id that is there twice should go out once."
+  }
+
+  assert {
+    condition = (
+      azuread_conditional_access_policy.this["all but the office"].grant_controls[0].authentication_strength_policy_id == "/policies/authenticationStrengthPolicies/bbbbbbbb-0000-0000-0000-000000000000"
+      && azuread_conditional_access_policy.this["by key and by id"].grant_controls[0].authentication_strength_policy_id == "/policies/authenticationStrengthPolicies/dddddddd-0000-0000-0000-000000000000"
+      && azuread_conditional_access_policy.this["some countries"].grant_controls[0].authentication_strength_policy_id == "/policies/authenticationStrengthPolicies/cccccccc-0000-0000-0000-000000000000"
+    )
+    error_message = "A strength should come from its key, or from an id as it is given."
+  }
+
+  assert {
+    condition = (
+      jsonencode(output.named_location_ids) == jsonencode({ "countries" = "c0c0c0c0-0000-0000-0000-000000000000", "office" = "0ff1ce00-0000-0000-0000-000000000000" })
+      && output.authentication_strength_policy_ids["Phishing resistant"] == "/policies/authenticationStrengthPolicies/bbbbbbbb-0000-0000-0000-000000000000"
+      && output.conditional_access_policy_ids["all but the office"] == azuread_conditional_access_policy.this["all but the office"].object_id
+    )
+    error_message = "The id outputs should give the ids by key."
+  }
+
+  assert {
+    condition = (
+      output.named_locations["office"].display_name == "office"
+      && output.authentication_strength_policies["Phishing resistant"].display_name == "Phishing resistant"
+      && output.conditional_access_policies["some countries"].display_name == "some countries"
+    )
+    error_message = "The object outputs should give the resources by key."
+  }
+
+  assert {
+    condition     = output.trusted_named_locations == tolist(["office"])
+    error_message = "trusted_named_locations should have the trusted location and nothing else."
+  }
+}
+
+# Entra ID keeps a nested setting that an update leaves out. The next two runs share a state: the first makes
+# the policies, the second takes one thing out of each.
+run "policies_as_they_were" {
+  command = apply
+
+  variables {
+    conditional_access_policies = {
+      "new: application filter"  = { conditions = merge(var.everybody, { applications = { included_applications = ["All"], filter = { mode = "exclude", rule = "x" } } }), grant_controls = var.mfa }
+      "new: insider risk"        = { conditions = merge(var.everybody, { insider_risk_levels = "elevated", user_risk_levels = ["high"] }), grant_controls = var.mfa }
+      "new: strength to mfa"     = { conditions = var.everybody, grant_controls = { authentication_strength_policy_id = "/policies/authenticationStrengthPolicies/cccccccc-0000-0000-0000-000000000000" } }
+      "new: persistent browser"  = { conditions = var.everybody, session_controls = { persistent_browser_mode = "always", sign_in_frequency_interval = "everyTime" } }
+      "new: sign-in frequency"   = { conditions = var.everybody, session_controls = { persistent_browser_mode = "never", sign_in_frequency = 4, sign_in_frequency_period = "hours" } }
+      "new: every time"          = { conditions = var.everybody, session_controls = { persistent_browser_mode = "never", sign_in_frequency_interval = "everyTime" } }
+      "new: kind of sign-in"     = { conditions = var.everybody, session_controls = { sign_in_frequency = 4, sign_in_frequency_period = "hours", sign_in_frequency_authentication_type = "secondaryAuthentication" } }
+      "new: workload identities" = { conditions = { applications = { included_applications = ["All"] }, users = { included_users = ["None"] }, client_applications = { included_service_principals = ["22222222-2222-2222-2222-222222222222"] } }, grant_controls = var.block }
+
+      "same: every time to hours"  = { conditions = var.everybody, session_controls = { sign_in_frequency_interval = "everyTime" } }
+      "same: strength to strength" = { conditions = var.everybody, grant_controls = { authentication_strength_policy_id = "/policies/authenticationStrengthPolicies/cccccccc-0000-0000-0000-000000000000" } }
+      "same: other changes"        = { conditions = merge(var.everybody, { platforms = { included_platforms = ["linux"] } }), grant_controls = var.mfa }
+    }
+  }
+}
+
+run "a_policy_that_loses_a_setting_is_made_again" {
+  command = apply
+
+  variables {
+    conditional_access_policies = {
+      "new: application filter"  = { conditions = var.everybody, grant_controls = var.mfa }
+      "new: insider risk"        = { conditions = merge(var.everybody, { user_risk_levels = ["high"] }), grant_controls = var.mfa }
+      "new: strength to mfa"     = { conditions = var.everybody, grant_controls = var.mfa }
+      "new: persistent browser"  = { conditions = var.everybody, session_controls = { sign_in_frequency_interval = "everyTime" } }
+      "new: sign-in frequency"   = { conditions = var.everybody, session_controls = { persistent_browser_mode = "never" } }
+      "new: every time"          = { conditions = var.everybody, session_controls = { persistent_browser_mode = "never" } }
+      "new: kind of sign-in"     = { conditions = var.everybody, session_controls = { sign_in_frequency = 4, sign_in_frequency_period = "hours" } }
+      "new: workload identities" = { conditions = var.everybody, grant_controls = var.mfa }
+
+      "same: every time to hours"  = { conditions = var.everybody, session_controls = { sign_in_frequency = 4, sign_in_frequency_period = "hours" } }
+      "same: strength to strength" = { conditions = var.everybody, grant_controls = { authentication_strength_policy_id = "/policies/authenticationStrengthPolicies/dddddddd-0000-0000-0000-000000000000" } }
+      "same: other changes"        = { state = "disabled", conditions = merge(var.everybody, { sign_in_risk_levels = ["high"] }), grant_controls = var.mfa }
+    }
+  }
+
+  assert {
+    condition = alltrue([
+      for key, id in output.conditional_access_policy_ids : (id == run.policies_as_they_were.conditional_access_policy_ids[key]) == startswith(key, "same: ")
+    ])
+    error_message = "A policy whose key starts with new should have been made again, and one whose key starts with same changed in place."
+  }
+
+  assert {
+    condition     = azuread_conditional_access_policy.this["same: every time to hours"].session_controls[0].sign_in_frequency_interval == "timeBased"
+    error_message = "A frequency in hours should say timeBased, or the provider keeps everyTime and refuses the plan."
+  }
+
+  assert {
+    condition     = azuread_conditional_access_policy.this["new: persistent browser"].session_controls[0].sign_in_frequency_interval == "everyTime"
+    error_message = "everyTime should go out as given."
+  }
+}
+
+# Every argument once, compared as a whole, so that one that is not sent shows.
+run "everything_a_policy_can_say" {
+  command = plan
+
+  variables {
+    conditional_access_policies = {
+      "everything" = {
+        display_name = "A display name"
+        state        = "enabled"
+
         conditions = {
-          applications = { included_applications = ["All"] }
-          users        = { included_roles = ["62e90394-69f5-4237-9190-012177145e10"] }
+          client_app_types                     = ["browser"]
+          sign_in_risk_levels                  = ["high"]
+          user_risk_levels                     = ["medium"]
+          service_principal_risk_levels        = ["low"]
+          insider_risk_levels                  = "elevated"
+          authentication_flow_transfer_methods = ["deviceCodeFlow"]
+
+          applications = {
+            included_applications = ["All"]
+            excluded_applications = ["Office365"]
+            filter                = { mode = "exclude", rule = "applications" }
+          }
+
+          users = {
+            included_groups = ["11111111-0000-0000-0000-000000000000"]
+            included_roles  = ["22222222-0000-0000-0000-000000000000"]
+            excluded_users  = ["33333333-0000-0000-0000-000000000000"]
+            excluded_groups = ["44444444-0000-0000-0000-000000000000"]
+            excluded_roles  = ["55555555-0000-0000-0000-000000000000"]
+
+            included_guests_or_external_users = {
+              guest_or_external_user_types = ["b2bCollaborationGuest", "serviceProvider"]
+              external_tenants             = { membership_kind = "all" }
+            }
+
+            excluded_guests_or_external_users = {
+              guest_or_external_user_types = ["serviceProvider"]
+              external_tenants             = { membership_kind = "enumerated", members = ["66666666-0000-0000-0000-000000000000"] }
+            }
+          }
+
+          platforms = { included_platforms = ["all"], excluded_platforms = ["linux"] }
+          locations = { included_locations = ["All"], excluded_locations = ["AllTrusted"] }
+          devices   = { filter = { mode = "include", rule = "devices" } }
         }
 
         grant_controls = {
-          authentication_strength_key = "Phishing resistant"
+          operator                          = "AND"
+          built_in_controls                 = ["compliantDevice"]
+          custom_authentication_factors     = ["a factor"]
+          terms_of_use                      = ["77777777-0000-0000-0000-000000000000"]
+          authentication_strength_policy_id = "/policies/authenticationStrengthPolicies/cccccccc-0000-0000-0000-000000000000"
+        }
+
+        session_controls = {
+          application_enforced_restrictions_enabled = true
+          cloud_app_security_policy                 = "monitorOnly"
+          disable_resilience_defaults               = true
+          persistent_browser_mode                   = "never"
+          sign_in_frequency                         = 4
+          sign_in_frequency_authentication_type     = "secondaryAuthentication"
+          sign_in_frequency_interval                = "timeBased"
+          sign_in_frequency_period                  = "hours"
         }
       }
     }
+
+    enforcement_acknowledged = ["everything"]
   }
 
   assert {
-    condition     = azuread_conditional_access_policy.this["require-phishing-resistant-admins"].grant_controls[0].authentication_strength_policy_id == azuread_authentication_strength_policy.this["Phishing resistant"].id
-    error_message = "An authentication_strength_key should resolve to the id of the strength policy this module created, which is what orders the two correctly."
+    condition     = azuread_conditional_access_policy.this["everything"].display_name == "A display name" && azuread_conditional_access_policy.this["everything"].state == "enabled"
+    error_message = "display_name and state should go out as given."
+  }
+
+  assert {
+    condition = jsonencode(azuread_conditional_access_policy.this["everything"].conditions) == jsonencode([{
+      client_app_types                     = ["browser"]
+      sign_in_risk_levels                  = ["high"]
+      user_risk_levels                     = ["medium"]
+      service_principal_risk_levels        = ["low"]
+      insider_risk_levels                  = "elevated"
+      authentication_flow_transfer_methods = ["deviceCodeFlow"]
+
+      applications = [{
+        included_applications = ["All"]
+        included_user_actions = null
+        excluded_applications = ["Office365"]
+        filter                = [{ mode = "exclude", rule = "applications" }]
+      }]
+
+      users = [{
+        included_users  = []
+        included_groups = ["11111111-0000-0000-0000-000000000000"]
+        included_roles  = ["22222222-0000-0000-0000-000000000000"]
+        excluded_users  = ["33333333-0000-0000-0000-000000000000"]
+        excluded_groups = ["44444444-0000-0000-0000-000000000000", "99999999-9999-9999-9999-999999999999"]
+        excluded_roles  = ["55555555-0000-0000-0000-000000000000"]
+
+        included_guests_or_external_users = [{
+          guest_or_external_user_types = ["b2bCollaborationGuest", "serviceProvider"]
+          external_tenants             = [{ membership_kind = "all", members = [] }]
+        }]
+
+        excluded_guests_or_external_users = [{
+          guest_or_external_user_types = ["serviceProvider"]
+          external_tenants             = [{ membership_kind = "enumerated", members = ["66666666-0000-0000-0000-000000000000"] }]
+        }]
+      }]
+
+      platforms           = [{ included_platforms = ["all"], excluded_platforms = ["linux"] }]
+      locations           = [{ included_locations = ["All"], excluded_locations = ["AllTrusted"] }]
+      devices             = [{ filter = [{ mode = "include", rule = "devices" }] }]
+      client_applications = []
+    }])
+    error_message = "Every condition should go out as given."
+  }
+
+  assert {
+    condition = jsonencode(azuread_conditional_access_policy.this["everything"].grant_controls) == jsonencode([{
+      operator                          = "AND"
+      built_in_controls                 = ["compliantDevice"]
+      custom_authentication_factors     = ["a factor"]
+      terms_of_use                      = ["77777777-0000-0000-0000-000000000000"]
+      authentication_strength_policy_id = "/policies/authenticationStrengthPolicies/cccccccc-0000-0000-0000-000000000000"
+    }])
+    error_message = "Every grant control should go out as given."
+  }
+
+  assert {
+    condition = jsonencode(azuread_conditional_access_policy.this["everything"].session_controls) == jsonencode([{
+      application_enforced_restrictions_enabled = true
+      cloud_app_security_policy                 = "monitorOnly"
+      disable_resilience_defaults               = true
+      persistent_browser_mode                   = "never"
+      sign_in_frequency                         = 4
+      sign_in_frequency_authentication_type     = "secondaryAuthentication"
+      sign_in_frequency_interval                = "timeBased"
+      sign_in_frequency_period                  = "hours"
+    }])
+    error_message = "Every session control should go out as given."
   }
 }
 
-run "named_location_keys_resolve_and_merge_with_literals" {
-  command = apply
+# What the policy above cannot say at the same time.
+run "the_other_conditions" {
+  command = plan
 
   variables {
-    named_locations = {
-      "UK offices" = {
-        ip = {
-          ip_ranges = ["203.0.113.0/24"]
-          trusted   = true
-        }
-      }
-    }
-
     conditional_access_policies = {
-      # Require MFA everywhere except from the office ranges. Deliberately not a block policy: the
-      # test is about location key resolution, and a block-everything-except-a-location policy is
-      # the classic way to lock yourself out, which the tenant-wide block check rightly flags.
-      "require-mfa-outside-uk" = {
-        conditions = {
-          applications = { included_applications = ["All"] }
-          users        = { included_users = ["All"] }
+      "user action" = {
+        conditions     = merge(var.everybody, { applications = { included_user_actions = ["urn:user:registerdevice"] } })
+        grant_controls = var.mfa
+      }
 
-          locations = {
-            included_locations     = ["All"]
-            excluded_location_keys = ["UK offices"]
+      "application filter" = {
+        conditions     = merge(var.everybody, { applications = { filter = { mode = "include", rule = "applications" } } })
+        grant_controls = var.mfa
+      }
+
+      "guests and devices" = {
+        conditions = merge(var.everybody, {
+          devices = { filter = { mode = "exclude", rule = "devices" } }
+          users = {
+            included_guests_or_external_users = {
+              guest_or_external_user_types = ["serviceProvider"]
+              external_tenants             = { membership_kind = "enumerated", members = ["11111111-0000-0000-0000-000000000000"] }
+            }
+            excluded_guests_or_external_users = {
+              guest_or_external_user_types = ["internalGuest"]
+            }
           }
-        }
-        grant_controls = { built_in_controls = ["mfa"] }
+        })
+        grant_controls = var.mfa
       }
-    }
-  }
 
-  assert {
-    condition     = azuread_conditional_access_policy.this["require-mfa-outside-uk"].conditions[0].locations[0].included_locations == tolist(["All"])
-    error_message = "A literal included location should pass through untouched."
-  }
-
-  assert {
-    condition     = azuread_conditional_access_policy.this["require-mfa-outside-uk"].conditions[0].locations[0].excluded_locations == tolist([azuread_named_location.this["UK offices"].object_id])
-    error_message = "An excluded_location_keys entry should resolve to the object id of the named location this module created."
-  }
-
-  assert {
-    condition     = output.trusted_named_locations == tolist(["UK offices"])
-    error_message = "trusted_named_locations should report the trusted location, because a trusted location is a bypass."
-  }
-}
-
-run "rejects_an_authentication_strength_key_that_does_not_exist" {
-  command = plan
-
-  variables {
-    conditional_access_policies = {
-      "orphan" = {
+      "workload" = {
         conditions = {
           applications = { included_applications = ["All"] }
-          users        = { included_users = ["All"] }
-        }
-        grant_controls = { authentication_strength_key = "No such strength" }
-      }
-    }
-  }
-
-  expect_failures = [var.conditional_access_policies]
-}
-
-run "rejects_a_location_key_that_does_not_exist" {
-  command = plan
-
-  variables {
-    conditional_access_policies = {
-      "orphan-location" = {
-        conditions = {
-          applications = { included_applications = ["All"] }
-          users        = { included_users = ["All"] }
-          locations    = { included_location_keys = ["No such location"] }
-        }
-        grant_controls = { built_in_controls = ["mfa"] }
-      }
-    }
-  }
-
-  expect_failures = [var.conditional_access_policies]
-}
-
-# ---------------------------------------------------------------------------------------------
-# Shape rules the API enforces and the provider does not.
-# ---------------------------------------------------------------------------------------------
-run "rejects_block_combined_with_another_control" {
-  command = plan
-
-  variables {
-    conditional_access_policies = {
-      "contradictory" = {
-        conditions = {
-          applications = { included_applications = ["All"] }
-          users        = { included_users = ["All"] }
-        }
-        grant_controls = { built_in_controls = ["block", "mfa"] }
-      }
-    }
-  }
-
-  expect_failures = [var.conditional_access_policies]
-}
-
-run "rejects_applications_and_user_actions_together" {
-  command = plan
-
-  variables {
-    conditional_access_policies = {
-      "both" = {
-        conditions = {
-          applications = {
-            included_applications = ["All"]
-            included_user_actions = ["urn:user:registersecurityinfo"]
+          users        = { included_users = ["None"] }
+          client_applications = {
+            included_service_principals = ["11111111-0000-0000-0000-000000000000"]
+            excluded_service_principals = ["22222222-0000-0000-0000-000000000000"]
+            filter                      = { mode = "exclude", rule = "service principals" }
           }
-          users = { included_users = ["All"] }
-        }
-        grant_controls = { built_in_controls = ["mfa"] }
-      }
-    }
-  }
-
-  expect_failures = [var.conditional_access_policies]
-}
-
-run "rejects_a_policy_that_includes_nobody" {
-  command = plan
-
-  variables {
-    conditional_access_policies = {
-      "nobody" = {
-        conditions = {
-          applications = { included_applications = ["All"] }
-          users        = { excluded_users = ["All"] }
-        }
-        grant_controls = { built_in_controls = ["mfa"] }
-      }
-    }
-  }
-
-  expect_failures = [var.conditional_access_policies]
-}
-
-run "rejects_a_policy_with_no_controls" {
-  command = plan
-
-  variables {
-    conditional_access_policies = {
-      "inert" = {
-        conditions = {
-          applications = { included_applications = ["All"] }
-          users        = { included_users = ["All"] }
-        }
-      }
-    }
-  }
-
-  expect_failures = [var.conditional_access_policies]
-}
-
-run "rejects_an_unknown_state" {
-  command = plan
-
-  variables {
-    conditional_access_policies = {
-      "wrong-state" = {
-        state = "reportOnly"
-
-        conditions = {
-          applications = { included_applications = ["All"] }
-          users        = { included_users = ["All"] }
-        }
-        grant_controls = { built_in_controls = ["mfa"] }
-      }
-    }
-  }
-
-  expect_failures = [var.conditional_access_policies]
-}
-
-run "rejects_an_unknown_built_in_control" {
-  command = plan
-
-  variables {
-    conditional_access_policies = {
-      "typo" = {
-        conditions = {
-          applications = { included_applications = ["All"] }
-          users        = { included_users = ["All"] }
-        }
-        grant_controls = { built_in_controls = ["requireMfa"] }
-      }
-    }
-  }
-
-  expect_failures = [var.conditional_access_policies]
-}
-
-# ---------------------------------------------------------------------------------------------
-# Named locations.
-# ---------------------------------------------------------------------------------------------
-run "named_location_needs_exactly_one_kind" {
-  command = plan
-
-  variables {
-    named_locations = {
-      "Confused" = {
-        ip      = { ip_ranges = ["203.0.113.0/24"] }
-        country = { countries_and_regions = ["GB"] }
-      }
-    }
-  }
-
-  expect_failures = [var.named_locations]
-}
-
-run "rejects_a_country_code_that_is_not_iso_3166" {
-  command = plan
-
-  variables {
-    named_locations = {
-      "Bad country" = {
-        country = { countries_and_regions = ["United Kingdom"] }
-      }
-    }
-  }
-
-  expect_failures = [var.named_locations]
-}
-
-run "country_named_location_builds" {
-  command = plan
-
-  variables {
-    named_locations = {
-      "Permitted countries" = {
-        country = {
-          countries_and_regions                 = ["GB", "IE"]
-          include_unknown_countries_and_regions = true
-        }
-      }
-    }
-  }
-
-  assert {
-    condition     = azuread_named_location.this["Permitted countries"].country[0].countries_and_regions == tolist(["GB", "IE"])
-    error_message = "Country codes should pass through."
-  }
-
-  assert {
-    condition     = azuread_named_location.this["Permitted countries"].country[0].country_lookup_method == "clientIpAddress"
-    error_message = "country_lookup_method should default to clientIpAddress."
-  }
-
-  assert {
-    condition     = length(output.trusted_named_locations) == 0
-    error_message = "A country location cannot be trusted, so it should not appear in trusted_named_locations."
-  }
-}
-
-# ---------------------------------------------------------------------------------------------
-# Enforcement acknowledgement.
-# ---------------------------------------------------------------------------------------------
-run "acknowledged_enforcement_is_reported_without_warning" {
-  command = plan
-
-  variables {
-    conditional_access_policies = {
-      "block-legacy-auth" = {
-        state = "enabled"
-
-        conditions = {
-          client_app_types = ["exchangeActiveSync", "other"]
-          applications     = { included_applications = ["All"] }
-          users            = { included_users = ["All"] }
         }
         grant_controls = { built_in_controls = ["block"] }
       }
-    }
 
-    # Signed off, having been run in report-only first. Without this the check block fires, which is
-    # the behaviour the module wants for an unreviewed move to enforcement.
-    enforcement_acknowledged = ["block-legacy-auth"]
-  }
-
-  assert {
-    condition     = output.enforced_policies == tolist(["block-legacy-auth"])
-    error_message = "enforced_policies should list the enabled policy."
-  }
-
-  assert {
-    condition     = length(output.report_only_policies) == 0
-    error_message = "Nothing should remain in report-only here."
-  }
-}
-
-# ---------------------------------------------------------------------------------------------
-# The checks, which warn and never stop a run.
-# ---------------------------------------------------------------------------------------------
-run "warns_about_enforcement_nobody_acknowledged" {
-  command = plan
-
-  variables {
-    conditional_access_policies = {
-      "require-mfa" = {
-        state = "enabled"
-
+      "workload filter" = {
         conditions = {
-          applications = { included_applications = ["All"] }
-          users        = { included_users = ["All"] }
-        }
-        grant_controls = { built_in_controls = ["mfa"] }
-      }
-    }
-  }
-
-  expect_failures = [check.enforcement_is_acknowledged]
-}
-
-run "warns_about_a_tenant_wide_block" {
-  command = plan
-
-  variables {
-    conditional_access_policies = {
-      "block-everything" = {
-        conditions = {
-          applications = { included_applications = ["All"] }
-          users        = { included_users = ["All"] }
+          applications        = { included_applications = ["All"] }
+          users               = { included_users = ["None"] }
+          client_applications = { filter = { mode = "include", rule = "service principals" } }
         }
         grant_controls = { built_in_controls = ["block"] }
       }
     }
   }
 
-  expect_failures = [check.tenant_wide_block_is_intentional]
-}
-
-run "warns_about_a_broad_trusted_location" {
-  command = plan
-
-  variables {
-    named_locations = {
-      "everything private" = {
-        ip = {
-          ip_ranges = ["10.0.0.0/8"]
-          trusted   = true
-        }
-      }
-    }
+  assert {
+    condition     = jsonencode(azuread_conditional_access_policy.this["user action"].conditions[0].applications) == jsonencode([{ included_applications = null, included_user_actions = ["urn:user:registerdevice"], excluded_applications = [], filter = [] }])
+    error_message = "A policy on a user action should send no included_applications, not even an empty list, or the provider refuses it."
   }
 
-  expect_failures = [check.trusted_locations_are_narrow]
+  assert {
+    condition     = jsonencode(azuread_conditional_access_policy.this["application filter"].conditions[0].applications) == jsonencode([{ included_applications = [], included_user_actions = null, excluded_applications = [], filter = [{ mode = "include", rule = "applications" }] }])
+    error_message = "A policy with an application filter alone should send an empty included_applications next to the filter."
+  }
+
+  assert {
+    condition = (
+      jsonencode(azuread_conditional_access_policy.this["guests and devices"].conditions[0].users[0].included_guests_or_external_users) == jsonencode([{
+        guest_or_external_user_types = ["serviceProvider"]
+        external_tenants             = [{ membership_kind = "enumerated", members = ["11111111-0000-0000-0000-000000000000"] }]
+      }])
+      && jsonencode(azuread_conditional_access_policy.this["guests and devices"].conditions[0].users[0].excluded_guests_or_external_users) == jsonencode([{
+        guest_or_external_user_types = ["internalGuest"]
+        external_tenants             = [{ membership_kind = "all", members = [] }]
+      }])
+      && azuread_conditional_access_policy.this["guests and devices"].conditions[0].devices[0].filter[0].mode == "exclude"
+    )
+    error_message = "Guests of some organisations, and a device filter that excludes, should go out as given. Without external_tenants, guests of every organisation are meant."
+  }
+
+  assert {
+    condition = jsonencode([
+      for key in ["workload", "workload filter"] : azuread_conditional_access_policy.this[key].conditions[0].client_applications[0]
+      ]) == jsonencode([
+      { included_service_principals = ["11111111-0000-0000-0000-000000000000"], excluded_service_principals = ["22222222-0000-0000-0000-000000000000"], filter = [{ mode = "exclude", rule = "service principals" }] },
+      { included_service_principals = [], excluded_service_principals = [], filter = [{ mode = "include", rule = "service principals" }] },
+    ])
+    error_message = "client_applications should go out as given."
+  }
 }
 
-run "a_broad_location_that_is_not_trusted_does_not_warn" {
+run "locations_and_strengths" {
   command = plan
 
   variables {
     named_locations = {
-      "everything private" = {
-        ip = {
-          ip_ranges = ["10.0.0.0/8"]
-        }
-      }
+      "ranges"           = { ip = { ip_ranges = ["203.0.113.0/24", "2001:db8::/32", "203.0.113.0/24"] } }
+      "trusted"          = { ip = { ip_ranges = ["198.51.100.0/24"], trusted = true } }
+      "countries"        = { country = { countries_and_regions = ["GB", "IE", "GB"] } }
+      "countries by GPS" = { country = { countries_and_regions = ["GB"], country_lookup_method = "authenticatorAppGps", include_unknown_countries_and_regions = true } }
+    }
+
+    authentication_strength_policies = {
+      "Phishing resistant" = { allowed_combinations = ["fido2", "x509CertificateMultiFactor"], description = "What it is for." }
+    }
+
+    timeouts = { create = "1m", delete = "2m", read = "3m", update = "4m" }
+
+    conditional_access_policies = {
+      "p" = { conditions = var.everybody, grant_controls = var.mfa }
     }
   }
 
   assert {
-    condition     = length(output.trusted_named_locations) == 0
-    error_message = "A location should not be trusted unless the caller says so."
+    condition = jsonencode({ for name, location in azuread_named_location.this : name => { ip = location.ip, country = location.country } if name == location.display_name }) == jsonencode({
+      "ranges"           = { ip = [{ ip_ranges = ["203.0.113.0/24", "2001:db8::/32"], trusted = false }], country = [] }
+      "trusted"          = { ip = [{ ip_ranges = ["198.51.100.0/24"], trusted = true }], country = [] }
+      "countries"        = { ip = [], country = [{ countries_and_regions = ["GB", "IE"], country_lookup_method = "clientIpAddress", include_unknown_countries_and_regions = false }] }
+      "countries by GPS" = { ip = [], country = [{ countries_and_regions = ["GB"], country_lookup_method = "authenticatorAppGps", include_unknown_countries_and_regions = true }] }
+    })
+    error_message = "Every location should go out as given, under its key, with each range and country once, and be trusted only when it says so."
+  }
+
+  assert {
+    condition = (
+      azuread_authentication_strength_policy.this["Phishing resistant"].display_name == "Phishing resistant"
+      && azuread_authentication_strength_policy.this["Phishing resistant"].description == "What it is for."
+      && azuread_authentication_strength_policy.this["Phishing resistant"].allowed_combinations == toset(["fido2", "x509CertificateMultiFactor"])
+    )
+    error_message = "The strength should go out as given, under its key."
+  }
+
+  assert {
+    condition = alltrue([
+      for resource in concat(values(azuread_named_location.this), values(azuread_authentication_strength_policy.this), values(azuread_conditional_access_policy.this)) :
+      jsonencode(resource.timeouts) == jsonencode(var.timeouts)
+    ])
+    error_message = "Every resource should have the timeouts."
   }
 }

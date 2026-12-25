@@ -14,33 +14,22 @@
 
 # Complete example
 
-A break-glass group, two named locations, an authentication strength, and three policies covering the
-shapes an estate actually uses.
+Four policies in report-only: a block of legacy authentication, phishing-resistant MFA for privileged roles,
+MFA outside the office, and a block of guests from other countries. With them come the emergency access group
+that all four exclude, two named locations and an authentication strength.
 
-**Read this before running it.** Conditional access is tenant scoped and security critical. Unlike
-the other examples in this library, applying this one changes the security configuration of a real
-tenant rather than creating disposable resources in a resource group.
+**This changes the Conditional Access configuration of a tenant, so use a test tenant.** With the Azure CLI,
+`az account show --query tenantId` says which one you are signed in to. Sign in as a service principal, because
+[a person cannot make an authentication strength](https://github.com/Azure/azure-cli/issues/33062) with the Azure CLI.
+It needs the [permissions](../../README.md#permissions-roles-and-licences) for a group that is assignable to roles as
+well.
 
-What makes it safe to run:
+The four enforce nothing, because none of them asks for what report-only
+[treats differently](../../README.md#report-only): a user action, a compliant device or a GPS location. Before you
+enforce one, add at least two cloud-only accounts to the emergency access group by hand, and sign in with each.
+Before you enforce the one for privileged roles, have every administrator register a passkey, Windows Hello for
+Business or a certificate: whoever has none of them is locked out.
 
-- **Every policy is left in report-only**, the module's default. Report-only policies write what they
-  *would* have done to the sign-in logs and affect nobody's access. `enforcement_acknowledged` is
-  deliberately empty, so nothing here is enforced.
-- A break-glass group is created and excluded from every policy automatically.
-
-What to check anyway: that you are pointed at a test tenant, and that a destroy afterwards is
-acceptable. `just e2e complete` does both.
-
-The group's **members are deliberately not managed here**. An emergency access account provisioned by
-the same pipeline that could lock you out is not an emergency access account.
-
-Three details worth copying: the legacy-authentication block is safe as a tenant-wide block precisely
-because `client_app_types` narrows it to protocols that cannot do modern authentication; the
-privileged-role policy composes an authentication strength by **key** rather than by copying an id;
-and the location-based policy **requires MFA rather than blocking**, because a
-block-everything-except-a-location policy is the classic way to lock a tenant out when the location
-turns out to be wrong.
-
-Run it with `just e2e complete`, which applies the stack then always destroys it.
+Run it with `just e2e complete`, which applies the stack then always destroys it, the group included.
 
 [![Terraform Registry](https://img.shields.io/badge/registry-libre--devops-7B42BC?logo=terraform&logoColor=white)](https://registry.terraform.io/namespaces/libre-devops)

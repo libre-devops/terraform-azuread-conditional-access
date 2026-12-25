@@ -1,84 +1,95 @@
 locals {
-  # Policies whose state is enabled without the key appearing in the acknowledgement list.
-  unacknowledged_enforcement = sort(tolist(setsubtract(
-    toset([for key, policy in var.conditional_access_policies : key if policy.state == "enabled"]),
-    var.enforcement_acknowledged,
-  )))
-
-  # The lockout shape: a block grant, every application, every user, AND a client app type that
-  # covers interactive sign-in.
-  #
-  # The client app type clause is what makes this check worth having rather than noise. Microsoft's
-  # own recommended baseline for blocking legacy authentication is block + All applications + All
-  # users, and it is safe precisely because client_app_types narrows it to exchangeActiveSync and
-  # other. Flagging that would flag the most standard policy in existence. What is actually
-  # dangerous is the same policy reaching browsers and modern clients, which denies interactive
-  # sign-in to the whole tenant.
-  tenant_wide_block_policies = sort([
+  unacknowledged_policies = sort([
     for key, policy in var.conditional_access_policies : key
-    if(
-      try(contains(policy.grant_controls.built_in_controls, "block"), false)
-      && try(contains(policy.conditions.applications.included_applications, "All"), false)
-      && try(contains(policy.conditions.users.included_users, "All"), false)
-      && anytrue([
-        contains(policy.conditions.client_app_types, "all"),
-        contains(policy.conditions.client_app_types, "browser"),
-      ])
-    )
+    if policy.state == "enabled" && !contains(var.enforcement_acknowledged, key)
   ])
 
-  # Trusted named locations broader than a /16. A trusted location satisfies "except from a trusted
-  # location", so its size is the size of the bypass.
-  broad_trusted_locations = {
-    for name, location in var.named_locations :
-    name => [
-      for range in location.ip.ip_ranges : range
-      if(
-        length(regexall("^[0-9.]+/([0-9]{1,2})$", range)) > 0
-        ? tonumber(one(regexall("^[0-9.]+/([0-9]{1,2})$", range))[0]) < 16
-        : false
-      )
+  unknown_acknowledgements = sort(setsubtract(var.enforcement_acknowledged, keys(var.conditional_access_policies)))
+
+  # Policies that block every application, with no condition that keeps them off most sign-ins. Every
+  # location except a few is no such condition: one wrong range locks the tenant out. An acknowledged
+  # policy is meant that way.
+  broad_blocks = {
+    for key, policy in var.conditional_access_policies : key => policy.conditions if alltrue([
+      policy.state != "disabled",
+      !contains(var.enforcement_acknowledged, key),
+      try(contains(policy.grant_controls.built_in_controls, "block"), false),
+      contains(policy.conditions.applications.included_applications, "All"),
+      try(contains(policy.conditions.locations.included_locations, "All"), true),
+      try(contains(policy.conditions.platforms.included_platforms, "all") && length(policy.conditions.platforms.excluded_platforms) == 0, true),
+      policy.conditions.devices == null,
+      policy.conditions.insider_risk_levels == null,
+      length(concat(
+        policy.conditions.sign_in_risk_levels,
+        policy.conditions.user_risk_levels,
+        policy.conditions.service_principal_risk_levels,
+        tolist(policy.conditions.authentication_flow_transfer_methods),
+      )) == 0,
+    ])
+  }
+
+  # The usual block of legacy authentication names none of these client types, so it is not in here.
+  tenant_wide_blocks = sort([
+    for key, conditions in local.broad_blocks : key
+    if contains(conditions.users.included_users, "All")
+    && length(setintersection(conditions.client_app_types, ["all", "browser", "mobileAppsAndDesktopClients"])) > 0
+  ])
+
+  service_principal_blocks = sort([
+    for key, conditions in local.broad_blocks : key
+    if try(alltrue([
+      contains(conditions.client_applications.included_service_principals, "ServicePrincipalsInMyTenant"),
+      length(conditions.client_applications.excluded_service_principals) == 0,
+      conditions.client_applications.filter == null,
+    ]), false)
+  ])
+
+  # Everybody inside a trusted location, or one that a policy excludes, gets past a control.
+  exempt_locations = concat(
+    [for name, location in var.named_locations : name if try(location.ip.trusted, false)],
+    flatten([for policy in var.conditional_access_policies : try(policy.conditions.locations.excluded_location_keys, [])]),
+  )
+
+  broad_exempt_ranges = sort(distinct(flatten([
+    for name in local.exempt_locations : [
+      for range in try(var.named_locations[name].ip.ip_ranges, []) : "${name} (${range})"
+      if tonumber(split("/", range)[1]) < (strcontains(range, ":") ? 32 : 16)
     ]
-    if location.ip == null ? false : location.ip.trusted
-  }
-
-  broad_trusted_locations_with_hits = {
-    for name, ranges in local.broad_trusted_locations : name => ranges if length(ranges) > 0
-  }
-
+  ])))
 }
 
-# check blocks run after plan and apply and warn without blocking. Conditional access is the one
-# place in a tenant where a clean apply can deny everybody access to everything, so these lean
-# towards being noticed.
-
-# The default state is report-only, so reaching enabled is deliberate. This records that it was.
+# Checks warn, and never stop a run.
 check "enforcement_is_acknowledged" {
   assert {
-    condition     = length(local.unacknowledged_enforcement) == 0
-    error_message = "These policies are set to enabled but are not named in enforcement_acknowledged: ${join(", ", local.unacknowledged_enforcement)}. Run a policy in report-only first, read the sign-in logs for what it would have done, then add its key to enforcement_acknowledged in the same change that enforces it (advisory)."
+    condition     = length(local.unacknowledged_policies) == 0
+    error_message = "These policies have state enabled and are not named in enforcement_acknowledged: ${join(", ", local.unacknowledged_policies)}. Run a policy in report-only first and read in the sign-in logs what it would have done. Then add its key to enforcement_acknowledged in the change that enforces it (advisory)."
   }
 }
 
-# Block, all applications, all users. Legitimate for a documented control such as blocking legacy
-# authentication, and catastrophic when it lands by accident.
+check "acknowledged_policies_exist" {
+  assert {
+    condition     = length(local.unknown_acknowledgements) == 0
+    error_message = "enforcement_acknowledged names policies that do not exist: ${join(", ", local.unknown_acknowledgements)}. Write keys of conditional_access_policies, and remove the ones that are gone (advisory)."
+  }
+}
+
 check "tenant_wide_block_is_intentional" {
   assert {
-    condition     = length(local.tenant_wide_block_policies) == 0
-    error_message = "These policies block ALL users from ALL applications: ${join(", ", local.tenant_wide_block_policies)}. The break-glass groups are excluded automatically, so recovery is possible, but confirm the client_app_types and other conditions narrow this to what you meant, because as written it denies the tenant (advisory)."
+    condition     = length(local.tenant_wide_blocks) == 0
+    error_message = "These policies block every user from every application, apart from what they exclude: ${join(", ", local.tenant_wide_blocks)}. Narrow them with client_app_types or another condition. If you mean it, add their keys to enforcement_acknowledged (advisory)."
   }
 }
 
-# A trusted location is a bypass, and a large one is a large bypass.
-check "trusted_locations_are_narrow" {
+check "service_principal_block_is_intentional" {
   assert {
-    condition     = length(local.broad_trusted_locations_with_hits) == 0
-    error_message = "These trusted named locations contain ranges broader than a /16: ${join("; ", [for name, ranges in local.broad_trusted_locations_with_hits : "${name} -> ${join(", ", ranges)}"])}. Anything inside a trusted location satisfies an except-from-trusted-location control, so the range is the size of the bypass (advisory)."
+    condition     = length(local.service_principal_blocks) == 0
+    error_message = "These policies block every service principal of the tenant, which can stop the pipelines that run Terraform: ${join(", ", local.service_principal_blocks)}. Name the ones to block in included_service_principals, or put the ones that must keep working in excluded_service_principals. If you mean it, add their keys to enforcement_acknowledged (advisory)."
   }
 }
 
-# Note: there is deliberately NO check for a policy using the built-in mfa control rather than a
-# named authentication strength. Preferring phishing-resistant methods is real advice, and it is on
-# the authentication_strength_policies variable and in the README, but requiring built-in MFA is a
-# standard and legitimate configuration in most tenants. A check that fires on every plan for a
-# normal setup teaches people to ignore checks, which costs more than it saves.
+check "exempt_ranges_are_narrow" {
+  assert {
+    condition     = length(local.broad_exempt_ranges) == 0
+    error_message = "These named locations are trusted, or excluded by a policy, and have a wide range: ${join(", ", local.broad_exempt_ranges)}. Everybody inside it gets past the control. Keep IPv4 ranges at /16 or narrower, and IPv6 ranges at /32 or narrower (advisory)."
+  }
+}

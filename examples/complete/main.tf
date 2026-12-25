@@ -1,76 +1,78 @@
-# Complete call: a break-glass group, a named location, an authentication strength, and three
-# policies covering the shapes an estate actually uses.
-#
-# READ THIS BEFORE RUNNING IT. Conditional access is tenant scoped and security critical. Unlike the
-# other examples in this library, applying this one changes the security configuration of a real
-# tenant rather than creating disposable resources in a resource group.
-#
-# What makes it safe to run:
-#
-#   - EVERY policy is left in report-only (the module's default). Report-only policies write what
-#     they WOULD have done to the sign-in logs and affect nobody's access. enforcement_acknowledged
-#     is deliberately empty, so nothing here is enforced.
-#   - A break-glass group is created and excluded from every policy automatically.
-#
-# What to check before running it anyway: that you are pointed at a test tenant, and that a
-# `terraform destroy` afterwards is acceptable. `just e2e complete` does both.
+# Four policies, an emergency access group that they all exclude, and the locations and the strength they use.
+# Every policy is in report-only: it writes what it would have done to the sign-in logs, and enforces nothing.
+
 locals {
-  break_glass_name = "grp-${var.short}-break-glass-emergency-access"
+  # The roles for which Microsoft recommends phishing-resistant MFA, with their template ids:
+  # https://learn.microsoft.com/en-us/entra/identity/conditional-access/policy-admin-phish-resistant-mfa
+  privileged_roles = {
+    "Application Administrator"               = "9b895d92-2cd3-44c7-9d02-a6ac2d5ea5c3"
+    "Authentication Administrator"            = "c4e39bd9-1100-46d3-8c65-fb160da0071f"
+    "Billing Administrator"                   = "b0f54661-2d74-4c50-afa3-1ec803f12efe"
+    "Cloud Application Administrator"         = "158c047a-c907-4556-b7ef-446551a6b5f7"
+    "Conditional Access Administrator"        = "b1be1c3e-b65d-4f19-8427-f6fa0d97feb9"
+    "Exchange Administrator"                  = "29232cdf-9323-42fd-ade2-1d097af3e4de"
+    "Global Administrator"                    = "62e90394-69f5-4237-9190-012177145e10"
+    "Helpdesk Administrator"                  = "729827e3-9c14-49f7-bb1b-9608f156bbb8"
+    "Password Administrator"                  = "966707d0-3269-4727-9be2-8c3a10f19b9d"
+    "Privileged Authentication Administrator" = "7be44c8a-adaf-4e2a-84d6-ab2649e08a13"
+    "Privileged Role Administrator"           = "e8611ab8-c189-46e8-94e1-60213ab1f814"
+    "Security Administrator"                  = "194ae4cb-b126-40b2-bd5b-6091b380977d"
+    "SharePoint Administrator"                = "f28a1f50-f6e7-4571-818b-6a12f2af6b6c"
+    "User Administrator"                      = "fe930be7-5e62-47db-91af-98c3a49a38b1"
+  }
 }
 
-# The emergency access group. Microsoft's guidance is two cloud-only accounts, excluded from every
-# conditional access policy, with credentials held offline. This creates the group; putting the
-# accounts in it is deliberately manual, because an emergency account provisioned by the same
-# pipeline that could lock you out is not an emergency account.
-resource "azuread_group" "break_glass" {
-  display_name     = local.break_glass_name
-  description      = "Emergency access accounts, excluded from every conditional access policy. Members are added by hand, never by pipeline."
-  security_enabled = true
+# Because this group is assignable to roles, only privileged administrators and its owner, the identity that
+# runs Terraform, can change who is in it. Put at least two cloud-only accounts in it by hand.
+#
+# Outside a test, keep this group in a configuration of its own, with prevent_destroy on the resource. A module
+# call cannot have prevent_destroy, and this example has to be destroyed again.
+module "emergency_access" {
+  source  = "libre-devops/group/azuread"
+  version = "~> 4.0"
+
+  groups = {
+    "grp-${var.short}-emergency-access" = {
+      description        = "Emergency access accounts, excluded from Conditional Access. Members are added by hand."
+      assignable_to_role = true
+
+      # Terraform makes the group and leaves its members alone.
+      membership_management = "separate"
+    }
+  }
 }
 
 module "conditional_access" {
   source = "../../"
 
-  # Injected into the excluded groups of every policy below. This is the module's whole reason for
-  # existing: it cannot be forgotten on the one policy where forgetting it matters.
-  break_glass_group_object_ids = [azuread_group.break_glass.object_id]
+  break_glass_group_object_ids = values(module.emergency_access.group_object_ids)
 
   named_locations = {
     "${var.short} office ranges" = {
       ip = {
-        # Documentation ranges (RFC 5737). Replace with your own egress ranges.
+        # Documentation ranges (RFC 5737). Write your own egress ranges here.
         ip_ranges = ["203.0.113.0/24", "198.51.100.0/24"]
         trusted   = true
       }
     }
 
     "${var.short} permitted countries" = {
-      country = {
-        countries_and_regions                 = ["GB", "IE"]
-        include_unknown_countries_and_regions = false
-      }
+      country = { countries_and_regions = ["GB", "IE"] }
     }
   }
 
-  # Phishing-resistant methods only. This is what the built-in mfa control is not: mfa accepts any
-  # second factor, including SMS and voice, which an adversary-in-the-middle kit relays without
-  # difficulty.
+  # The built-in mfa control takes any second factor, a text message included. This takes only the
+  # phishing-resistant methods.
   authentication_strength_policies = {
     "${var.short} phishing resistant" = {
-      description = "FIDO2, Windows Hello for Business, or certificate-based authentication."
-
-      allowed_combinations = [
-        "fido2",
-        "windowsHelloForBusiness",
-        "x509CertificateMultiFactor",
-      ]
+      description          = "FIDO2, Windows Hello for Business or certificate-based authentication."
+      allowed_combinations = ["fido2", "windowsHelloForBusiness", "x509CertificateMultiFactor"]
     }
   }
 
   conditional_access_policies = {
-    # The canonical legacy authentication block. Safe as a tenant-wide block precisely because
-    # client_app_types narrows it to the protocols that cannot do modern authentication, which is
-    # why the module's tenant-wide-block check does not fire on it.
+    # Only legacy authentication, so this can block every user: the older mail protocols, and every use of
+    # Exchange ActiveSync. The sign-in logs show who still needs them before you enforce it.
     "block-legacy-authentication" = {
       display_name = "Block legacy authentication"
 
@@ -80,30 +82,23 @@ module "conditional_access" {
         users            = { included_users = ["All"] }
       }
 
-      grant_controls = {
-        built_in_controls = ["block"]
-      }
+      grant_controls = { built_in_controls = ["block"] }
     }
 
-    # Phishing-resistant authentication for privileged roles, composed by KEY rather than by copying
-    # the strength policy's id. The role GUID is the well-known template id for Global Administrator.
-    "require-phishing-resistant-for-admins" = {
-      display_name = "Require phishing-resistant authentication for privileged roles"
+    # An administrator without a phishing-resistant method is locked out as soon as this is enforced.
+    "phishing-resistant-mfa-for-admins" = {
+      display_name = "Require phishing-resistant MFA for privileged roles"
 
       conditions = {
         applications = { included_applications = ["All"] }
-        users        = { included_roles = ["62e90394-69f5-4237-9190-012177145e10"] }
+        users        = { included_roles = values(local.privileged_roles) }
       }
 
-      grant_controls = {
-        authentication_strength_key = "${var.short} phishing resistant"
-      }
+      grant_controls = { authentication_strength_key = "${var.short} phishing resistant" }
     }
 
-    # MFA for everyone, except from the office ranges, composed by location KEY. Note this requires
-    # MFA rather than blocking: a block-everything-except-a-location policy is the classic way to
-    # lock a tenant out when the location definition turns out to be wrong.
-    "require-mfa-outside-the-office" = {
+    # MFA rather than a block: with a wrong office range, a block would keep everybody out.
+    "mfa-outside-the-office" = {
       display_name = "Require MFA outside the office ranges"
 
       conditions = {
@@ -116,19 +111,38 @@ module "conditional_access" {
         }
       }
 
-      grant_controls = {
-        built_in_controls = ["mfa"]
+      grant_controls   = { built_in_controls = ["mfa"] }
+      session_controls = { sign_in_frequency = 12, sign_in_frequency_period = "hours" }
+    }
+
+    "block-guests-from-other-countries" = {
+      display_name = "Block guests outside the permitted countries"
+
+      conditions = {
+        applications = { included_applications = ["All"] }
+
+        users = {
+          included_guests_or_external_users = {
+            # In the order in which Graph returns them, or every plan shows a change.
+            guest_or_external_user_types = [
+              "internalGuest",
+              "b2bCollaborationGuest",
+              "b2bCollaborationMember",
+              "b2bDirectConnectUser",
+              "otherExternalUser",
+              "serviceProvider",
+            ]
+            external_tenants = { membership_kind = "all" }
+          }
+        }
+
+        locations = {
+          included_locations     = ["All"]
+          excluded_location_keys = ["${var.short} permitted countries"]
+        }
       }
 
-      session_controls = {
-        sign_in_frequency          = 12
-        sign_in_frequency_period   = "hours"
-        sign_in_frequency_interval = "timeBased"
-      }
+      grant_controls = { built_in_controls = ["block"] }
     }
   }
-
-  # Deliberately empty. Every policy above stays in report-only, and enforcing one is a separate,
-  # reviewed change that adds its key here.
-  enforcement_acknowledged = []
 }

@@ -14,15 +14,7 @@
 
 # Minimal example
 
-One named location, and no conditional access policies at all.
-
-This is deliberately the safest thing the module can do. A named location is inert: it is a
-definition that policies may refer to, and on its own it changes nobody's access. Because no policy
-is declared, `break_glass_group_object_ids` is not required here.
-
-The ranges are RFC 5737 documentation ranges, so the example names nothing real. `trusted` is kept
-narrow on purpose, since anything inside a trusted location satisfies an
-except-from-a-trusted-location control.
+One named location and no policies, which is the smallest thing the module does.
 
 Run it with `just e2e minimal`, which applies the stack then always destroys it.
 

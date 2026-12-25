@@ -2,7 +2,7 @@
 #
 # Install just with either:
 #   brew install just
-#   uv tool add rust-just     # then call recipes as: uv run just <recipe>
+#   uv tool install rust-just
 #
 # The recipes wrap the LibreDevOpsHelpers engine functions in PowerShell so local development
 # mirrors the libre-devops/terraform-azure action. plan/apply/destroy use the remote azurerm
@@ -98,6 +98,15 @@ policy:
     Import-Module LibreDevOpsHelpers -Force
     Set-LdoLogFormat -Format Text
     Invoke-LdoTfPolicyCheck -PolicyPath policies -TestPath tests
+
+# Check the module sets every argument and block of the provider resources it manages, against the
+# provider schema Terraform installs. Deliberate gaps go in .schema-coverage.yaml with a reason.
+# Needs uv (https://docs.astral.sh/uv/).
+schema-coverage:
+    terraform init -backend=false -input=false | Out-Null
+    New-Item -ItemType Directory -Force .ldo | Out-Null
+    terraform providers schema -json > .ldo/schema.json
+    uv run --quiet --no-project --with python-hcl2==8.2.0 --with pyyaml==6.0.3 python -I schema_coverage.py .ldo/schema.json .
 
 # Sort variables/outputs, format, and regenerate the README from HEADER.md.
 docs:
