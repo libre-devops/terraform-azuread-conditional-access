@@ -17,13 +17,18 @@ resource_policy "azuread_conditional_access_policy" "emergency_access_excluded" 
   filter = core::alltrue([for conditions in attrs.conditions : core::length(conditions.client_applications) == 0])
 
   locals {
-    users           = core::flatten([for conditions in attrs.conditions : conditions.users])
-    excludes_users  = core::anytrue([for users in local.users : users.excluded_users != null ? core::length(users.excluded_users) > 0 : false])
+    users = core::flatten([for conditions in attrs.conditions : conditions.users])
+    # GuestsOrExternalUsers stands for every guest, and is no emergency access account.
+    excludes_users = core::anytrue([
+      for users in local.users : users.excluded_users != null ? core::anytrue([
+        for user in users.excluded_users : core::lower(core::valuetostring(user)) != "guestsorexternalusers"
+      ]) : false
+    ])
     excludes_groups = core::anytrue([for users in local.users : users.excluded_groups != null ? core::length(users.excluded_groups) > 0 : false])
   }
 
   enforce {
-    condition     = core::anytrue([local.excludes_users, local.excludes_groups])
+    condition     = core::anytrue([attrs.state == "disabled", local.excludes_users, local.excludes_groups])
     error_message = "Add the emergency access group to excluded_groups, or its accounts to excluded_users, in the users block, so that a mistake in the policy does not lock every administrator out of the tenant. Ignore this for a policy that can never apply to an administrator, such as one for guests."
   }
 }

@@ -68,6 +68,51 @@ resource "azuread_conditional_access_policy" "excludes_nobody" {
   }
 }
 
+# Every guest is excluded, and no emergency access account.
+resource "azuread_conditional_access_policy" "excludes_guests_only" {
+  expect_failure = true
+  attrs = {
+    state = "enabledForReportingButNotEnforced"
+    conditions = [{
+      client_app_types                     = ["all"]
+      sign_in_risk_levels                  = null
+      user_risk_levels                     = null
+      service_principal_risk_levels        = null
+      insider_risk_levels                  = null
+      authentication_flow_transfer_methods = null
+      applications                         = [{ included_applications = ["All"] }]
+      users                                = [{ included_users = ["All"], excluded_users = ["GuestsOrExternalUsers"], excluded_groups = [] }]
+      client_applications                  = []
+      devices                              = []
+      locations                            = []
+      platforms                            = []
+    }]
+    grant_controls = [{ built_in_controls = ["mfa"] }]
+  }
+}
+
+# A policy that is off locks nobody out.
+resource "azuread_conditional_access_policy" "disabled_and_excludes_nobody" {
+  attrs = {
+    state = "disabled"
+    conditions = [{
+      client_app_types                     = ["all"]
+      sign_in_risk_levels                  = null
+      user_risk_levels                     = null
+      service_principal_risk_levels        = null
+      insider_risk_levels                  = null
+      authentication_flow_transfer_methods = null
+      applications                         = [{ included_applications = ["All"] }]
+      users                                = [{ included_users = ["All"], excluded_users = [], excluded_groups = [] }]
+      client_applications                  = []
+      devices                              = []
+      locations                            = []
+      platforms                            = []
+    }]
+    grant_controls = [{ built_in_controls = ["mfa"] }]
+  }
+}
+
 resource "azuread_conditional_access_policy" "exclusions_left_out" {
   expect_failure = true
   attrs = {
